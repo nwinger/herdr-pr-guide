@@ -14,6 +14,18 @@ By hand:
 2. Run `herdr-app check ~/.config/herdr-app/mods/pr-guide`.
 3. Open the command palette and run "Reviews: pull requests that want you".
 
+## Update
+
+Give your agent in Herdr this repository and say: "Update this mod."
+
+By hand:
+
+1. Run `git pull` in your clone of this repository.
+2. Run `rsync -a --exclude config.json mods/pr-guide/ ~/.config/herdr-app/mods/pr-guide/`. This keeps your own `config.json`.
+3. Run `herdr-app check ~/.config/herdr-app/mods/pr-guide`.
+
+Herdr reloads the mod when its files change. You do not have to restart Herdr. Do not copy the folder with `cp -r`: that replaces your `config.json`.
+
 ## Before you install
 
 - The mod runs `gh` and `claude` (Claude Code). Both must be installed and logged in.
