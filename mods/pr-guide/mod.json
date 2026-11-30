@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "title": "Reviews",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Reviews: pull requests that want you",
+      "command": "tab.new",
+      "args": {
+        "mod": "pr-guide",
+        "name": "Reviews"
+      },
+      "words": "pr guide pull request review github diff approve"
+    }
+  ]
+}
