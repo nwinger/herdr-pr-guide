@@ -1,10 +1,10 @@
 // PR guide: the pull requests that want you, and each one as sections of related changes
 // with an explanation, line comments and a review.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, TextView, Popover } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, TextView, Popover, Popup } from "gpui-base";
 import { exec, spaces, panes, focused, theme, settings, window, nextCommand, checking, props, notify, setBadge, shared, setShared } from "herdr";
 import { gh, loadConfig, parseDiff, generate, plainGuide, reconcile, cachePath, rewrite, readCache, writeCache, LENGTHS, lengthOf } from "./guide.js";
-import { loadReviews, loadDetails, submitReview, replyToThread, commentOnPr, setResolved } from "./github.js";
+import { loadReviews, loadDetails, submitReview, replyToThread, commentOnPr, setResolved, listRepos, searchRepos } from "./github.js";
 import { palette, THEME_NAMES, language, tokenize } from "./syntax.js";
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -12,6 +12,8 @@ const ROW_BUDGET = 700;      // diff rows open at the start, over all sections
 const GROUP_LIMIT = 500;     // diff rows drawn for one file in one section
 const POLL_MS = 180000;      // how often the review lists are read again
 const QUICK = 60;            // changed lines up to which a pull request is a quick review
+const SUGGEST = 12;          // repositories in the dropdown of the field
+const RECENT = 8;            // repositories kept as recent
 const KIND_LABEL = { core: "Core", consequence: "Consequence", supporting: "Supporting" };
 const REVIEW_GROUPS = [["you", "Wants your review"], ["team", "Wants your team"], ["bots", "From bots"], ["waiting", "You reviewed · waits for the author"], ["approved", "Approved by you"]];
 const CREATED_GROUPS = [["approved", "Approved · ready to merge"], ["changes", "Changes requested"], ["failing", "Checks fail"], ["waiting", "Waits for review"], ["draft", "Draft"]];
@@ -19,7 +21,7 @@ const STATE_LABEL = { APPROVED: "Approved", CHANGES_REQUESTED: "Changes requeste
 const pad2 = (n) => String(n).padStart(2, "0");
 
 // The review lists are one set of data for all copies of the mod. One copy reads them, all copies draw them.
-const G = globalThis[Symbol.for("pr-guide.v1")] ??= { data: null, error: null, loading: false, at: 0, version: 0, known: null };
+const G = globalThis[Symbol.for("pr-guide.v1")] ??= { data: null, error: null, loading: false, at: 0, version: 0, known: null, repos: null, reposAt: 0 };
 
 function age(iso) {
   const min = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
@@ -75,7 +77,14 @@ export default class PrGuide extends View {
       return state;
     };
     this.input = track(InputState.new({ placeholder: "owner/repo, PR number or PR URL" }));
-    this.input.on("submit", (_e, cx) => this.go(this.input.value(), cx));
+    this.inputOpen = false; this.sugAt = 0; this.found = { text: "", repos: [] }; this.searchToken = 0;
+    this.input.on("focus", (_e, cx) => { this.inputOpen = true; this.sugAt = 0; cx.spawn(cx => this.loadRepoList(cx)); cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.inputOpen = false; cx.notify(); });
+    this.input.on("change", (_e, cx) => { this.sugAt = 0; this.searchLater(cx); cx.notify(); });
+    this.input.on("submit", (_e, cx) => {
+      const text = this.input.value(), target = parseTarget(text), pick = this.suggestions()[this.sugAt];
+      this.go(target?.pr || !pick ? text : pick, cx);
+    });
     this.draft = track(TextareaState.new({ placeholder: "Write a comment", rows: 3 }));
     this.reviewBody = track(TextareaState.new({ placeholder: "A text for the review (optional for an approval)", rows: 3 }));
     cx.spawn(async (cx) => {
@@ -84,6 +93,7 @@ export default class PrGuide extends View {
         const command = await nextCommand(), guide = this.screen === "guide" && this.pr && !this.busy;
         if (command === "focus") this.handle.focus();
         else if (command === "refresh") cx.spawn(cx => this.poll(cx, true));
+        else if (command === "repo" && this.screen === "list") this.input.focus();
         else if (!guide) continue;
         else if (command === "next") this.select(this.sel + 1, cx);
         else if (command === "prev") this.select(this.sel - 1, cx);
@@ -166,6 +176,61 @@ export default class PrGuide extends View {
     cx.notify();
   }
 
+  /** The repositories of this person, read once an hour for all copies of the mod. */
+  async loadRepoList(cx) {
+    if (G.repos && Date.now() - G.reposAt < 3600000) return;
+    G.reposAt = Date.now();
+    try { G.repos = await listRepos(); cx.notify(); } catch { G.repos ??= []; }
+  }
+
+  /** Searches GitHub for the typed text when the known repositories give few matches. */
+  searchLater(cx) {
+    const token = ++this.searchToken;
+    cx.timer.after(350, (cx) => {
+      const text = this.input.value().trim();
+      if (token !== this.searchToken || text.length < 2 || parseTarget(text)?.pr || this.matches(text).length >= 5) return;
+      cx.spawn(async (cx) => {
+        try {
+          const repos = await searchRepos(text);
+          if (token === this.searchToken) { this.found = { text, repos }; cx.notify(); }
+        } catch {}
+      });
+    });
+  }
+
+  /** The repositories the person knows: recent, the one of this space, the review lists, their own. */
+  knownRepos() {
+    const d = G.data, fromLists = d ? [...Object.values(d.toReview), ...Object.values(d.created)].flat().map(p => p.repo) : [];
+    const recent = Array.isArray(shared("pr-guide.recent")) ? shared("pr-guide.recent") : [];
+    return [...new Set([...recent, this.repo, ...fromLists, ...(G.repos ?? []), ...this.found.repos].filter(Boolean))];
+  }
+
+  /** The known repositories that match a text, best match first: name starts with it, then contains it, then has its letters in order. */
+  matches(text) {
+    const q = text.trim().toLowerCase(), all = this.knownRepos();
+    if (!q) return all;
+    const rank = (full) => {
+      const f = full.toLowerCase(), name = f.split("/")[1] ?? f;
+      if (name.startsWith(q) || f.startsWith(q)) return 0;
+      if (f.includes(q)) return 1;
+      let i = 0; for (const ch of f) if (ch === q[i]) i++;
+      return i === q.length ? 2 : -1;
+    };
+    return all.map((r, i) => ({ r, i, k: rank(r) })).filter(x => x.k >= 0).sort((a, b) => a.k - b.k || a.i - b.i).map(x => x.r);
+  }
+
+  /** The rows of the dropdown under the field. A PR number or URL gives no rows. */
+  suggestions() {
+    const text = this.input.value();
+    if (parseTarget(text)?.pr) return [];
+    return this.matches(text).slice(0, SUGGEST);
+  }
+
+  remember(repo) {
+    const recent = Array.isArray(shared("pr-guide.recent")) ? shared("pr-guide.recent") : [];
+    setShared("pr-guide.recent", [repo, ...recent.filter(r => r !== repo)].slice(0, RECENT));
+  }
+
   async loadRepo(cx) {
     const repo = this.repo;
     if (!repo || this.repoBusy) return;
@@ -174,7 +239,7 @@ export default class PrGuide extends View {
       const out = JSON.parse(await gh(["pr", "list", "-R", repo, "--limit", "40", "--json", "number,title,author,additions,deletions,changedFiles,isDraft,updatedAt,url,reviewDecision"]));
       this.prs = out.map(n => ({ key: `${repo}#${n.number}`, repo, number: n.number, title: n.title, url: n.url, author: n.author?.login ?? "", draft: n.isDraft,
         updatedAt: n.updatedAt, add: n.additions, del: n.deletions, files: n.changedFiles, decision: n.reviewDecision, checks: null, direct: false, team: null, myReview: null }));
-      this.prsOf = repo; save("repo", repo);
+      this.prsOf = repo; save("repo", repo); this.remember(repo);
     } catch (e) { this.prs = []; this.repoError = String(e.message ?? e); }
     this.repoBusy = false; cx.notify();
   }
@@ -416,6 +481,11 @@ export default class PrGuide extends View {
         if (this.composer) this.closeComposer(cx); else this.handle.focus();
         cx.stop_propagation(); cx.notify();
       } else if (k === "cmd-enter" && this.composer) { if (this.composer.kind === "line") this.addPending(cx); else this.sendNow(cx); cx.stop_propagation(); }
+      else if ((k === "down" || k === "up") && this.inputOpen) {
+        const n = this.suggestions().length;
+        if (n) this.sugAt = (this.sugAt + (k === "down" ? 1 : n - 1)) % n;
+        cx.stop_propagation(); cx.notify();
+      }
       return;
     }
     if (this.screen === "list") {
@@ -523,15 +593,14 @@ export default class PrGuide extends View {
         .child(div().px(8).font_semibold().text_size(14).child("Reviews"))
         .child(this.tabButton("pg-t-review", `To review${d ? ` ${wants}` : ""}`, this.tab === "review", t, cx => this.setTab("review", cx)))
         .child(this.tabButton("pg-t-created", `Created${d ? ` ${mine}` : ""}`, this.tab === "created", t, cx => this.setTab("created", cx)))
-        .child(this.tabButton("pg-t-repo", this.repo ? this.repo.split("/")[1] : "Repository", this.tab === "repo", t, cx => this.setTab("repo", cx)))
+        .child(this.tabButton("pg-t-repo", `${this.repo ? this.repo.split("/")[1] : "Repository"} ▾`, this.tab === "repo", t, cx => { if (this.tab === "repo") this.input.focus(); else this.setTab("repo", cx); }))
         .child(div().flex_1())
         .when(this.tab === "review", el => el
           .child(this.button("pg-o-team", this.showTeam ? "Team requests: on" : "Team requests: off", t, cx => { this.showTeam = !this.showTeam; save("team", this.showTeam); G.at = 0; cx.spawn(cx => this.poll(cx, true)); }))
           .child(this.button("pg-o-bots", this.showBots ? "Bots: on" : "Bots: off", t, cx => { this.showBots = !this.showBots; save("bots", this.showBots); cx.notify(); }))
           .child(this.button("pg-o-draft", this.showDrafts ? "Drafts: on" : "Drafts: off", t, cx => { this.showDrafts = !this.showDrafts; save("drafts", this.showDrafts); cx.notify(); })))
         .when(this.hiddenCount > 0 || this.showSnoozed, el => el.child(this.button("pg-o-snooze", this.showSnoozed ? "Hide snoozed" : `Snoozed: ${this.hiddenCount}`, t, cx => { this.showSnoozed = !this.showSnoozed; cx.notify(); })))
-        .child(div().id("pg-input").w(280).h(30).px(10).flex().items_center().rounded(7).border_1().border_color(t.border).cursor_text()
-          .child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+        .child(this.repoField(t))
         .child(this.button("pg-refresh", G.loading ? "Reading…" : "Refresh", t, cx => cx.spawn(cx => this.tab === "repo" ? this.loadRepo(cx) : this.poll(cx, true)))))
       .when(Boolean(busy), el => el.child(this.status("Reading the pull requests…", t)))
       .when(Boolean(error), el => el.child(div().px(24).py(12).text_color(t.ansi1).child(error)))
@@ -545,6 +614,28 @@ export default class PrGuide extends View {
       })))
       .child(h_flex().h(28).flex_none().px(24).gap(16).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
         .child("↑↓ select").child("enter open").child("s snooze until the next change").child("o GitHub").child("1 2 3 tabs").child("shift-r refresh").child("/ repository or PR"));
+  }
+
+  /** The field for owner/repo, a PR number or a PR URL, with a dropdown of repositories while it has the keyboard. */
+  repoField(t) {
+    const rows = this.inputOpen ? this.suggestions() : [];
+    this.sugAt = Math.max(0, Math.min(rows.length - 1, this.sugAt));
+    const field = div().id("pg-input").w(280).h(30).px(10).flex().items_center().rounded(7).border_1()
+      .border_color(this.inputOpen ? t.input : t.border).cursor_text()
+      .child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground));
+    const list = v_flex().w(280).mt(4).p(3).rounded(7).border_1().border_color(t.border).bg(t.popover)
+      .children(rows.map((r, i) => {
+        const [owner, name] = r.includes("/") ? r.split("/", 2) : ["", r];
+        return h_flex().id(`pg-sug-${r}`).h(26).px(8).gap(6).items_center().rounded(5).cursor_pointer().text_size(12)
+          .when(i === this.sugAt, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          // A press, not a click: the press takes the keyboard from the field, and the blur closes the list before a click.
+          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.go(r, cx); })
+          .child(div().flex_none().text_color(r === this.repo ? t.foreground : t.muted).child(name))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(owner))
+          .when(r === this.repo, el => el.child(div().flex_none().text_size(11).text_color(t.accent).child("✓")));
+      }))
+      .child(div().px(8).pt(4).pb(2).text_size(10).text_color(t.dim).child(rows.length ? "↑↓ select · enter open · esc close" : G.repos ? "No repository matches. Enter opens owner/repo as typed." : "Reading your repositories…"));
+    return Popup.new("pg-input-list", field).anchor("top_left").when(this.inputOpen, el => el.content(list));
   }
 
   // ---- drawing: threads and composers ----

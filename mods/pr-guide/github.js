@@ -133,3 +133,18 @@ export function setResolved(threadId, resolved) {
   const op = resolved ? "resolveReviewThread" : "unresolveReviewThread";
   return gql(`mutation($id: ID!) { ${op}(input: { threadId: $id }) { thread { id isResolved } } }`, { id: threadId });
 }
+
+/** The 100 repositories of this person (own, collaborator, organization member) with the most recent push first. */
+export async function listRepos() {
+  const out = await gh(["api", "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member", "-q", ".[].full_name"]);
+  return out.split("\n").map(s => s.trim()).filter(Boolean);
+}
+
+/** Repositories on GitHub that match a typed text. "owner/part" searches the repositories of that owner. */
+export async function searchRepos(text) {
+  const [owner, part] = text.includes("/") ? text.split("/", 2) : [null, text];
+  const q = [part ? `${part} in:name` : "", owner ? `user:${owner}` : ""].filter(Boolean).join(" ");
+  if (!q) return [];
+  const out = await gh(["api", "-X", "GET", "search/repositories", "-f", `q=${q}`, "-f", "per_page=10", "-q", ".items[].full_name"]);
+  return out.split("\n").map(s => s.trim()).filter(Boolean);
+}
