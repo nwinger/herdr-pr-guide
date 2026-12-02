@@ -84,15 +84,15 @@ function hunkRows(h) {
 export const LENGTHS = ["Concise", "Short", "Detailed"];
 const LENGTH_RULES = {
   Short: {
-    explanation: "one sentence of Markdown, 20 words or less. Say what changed. Add what the reviewer must check only if a real risk exists.",
+    explanation: "one sentence of Markdown, 12 words or less. Say what changed.",
     summary: "one sentence, 20 words or less, on what the pull request does as a whole.",
   },
   Concise: {
-    explanation: "one paragraph of Markdown with 2 or 3 short sentences. Say what changed and why. End with the one thing the reviewer must check, if one exists. No lists.",
+    explanation: "one or two sentences of Markdown, 30 words or less in total. Say what changed, then why if the diff shows it. Name at most 2 identifiers. No lists.",
     summary: "one sentence on what the pull request does as a whole.",
   },
   Detailed: {
-    explanation: "1 to 3 short paragraphs of Markdown. Say what changed and why this part exists. Say what the reviewer must check.",
+    explanation: "1 to 3 short paragraphs of Markdown. Say what changed and why this part exists.",
     summary: "one or two sentences on what the pull request does as a whole.",
   },
 };
@@ -107,6 +107,7 @@ Rules:
 - Hunks of one file can go in different sections. Put a test next to the code that it tests if the section stays small. If not, group the tests in a supporting section.
 - title: 3 to 7 words. Name the change, not the files.
 - explanation: ${LENGTH_RULES[length].explanation} Write short, plain sentences in the active voice. Use backticks for identifiers. Say only what the diff and the description show. Do not guess an intent that the input does not show.
+- check: the one thing the reviewer must verify in this section, as one sentence of 18 words or less. Give "" when the section has no real risk. Most supporting sections have none. Do not repeat the check in the explanation.
 - kind: "core", "consequence" or "supporting".
 - summary: ${LENGTH_RULES[length].summary}
 - Use 1 to 8 sections. A small pull request can have 1 section.
@@ -125,9 +126,10 @@ const SCHEMA = {
           title: { type: "string" },
           kind: { type: "string", enum: ["core", "consequence", "supporting"] },
           explanation: { type: "string" },
+          check: { type: "string" },
           hunks: { type: "array", items: { type: "string" } },
         },
-        required: ["title", "kind", "explanation", "hunks"],
+        required: ["title", "kind", "explanation", "check", "hunks"],
       },
     },
   },
@@ -240,7 +242,7 @@ export function reconcile(guide, files) {
     return {
       title: String(title || "Changes").slice(0, 120),
       kind: ["core", "consequence", "supporting"].includes(kind) ? kind : "supporting",
-      explanation: String(explanation ?? ""),
+      explanation: String(explanation ?? ""), check: "",
       groups, auto: Boolean(auto),
       add: groups.reduce((n, g) => n + g.add, 0), del: groups.reduce((n, g) => n + g.del, 0),
     };
@@ -253,15 +255,15 @@ export function reconcile(guide, files) {
     }
     // A section can have its own length: `length` names it and `texts` has the text of each length that the model wrote.
     const own = s.length && typeof s.texts?.[s.length] === "string" ? s.texts[s.length] : s.explanation;
-    if (ids.length) sections.push({ ...build(s.title, s.kind, own, ids, false), source: s });
+    if (ids.length) sections.push({ ...build(s.title, s.kind, own, ids, false), check: String(s.check ?? "").trim(), source: s });
   }
   const rest = [...byId.keys()].filter(id => !used.has(id));
   if (rest.length) sections.push(build("Other changes", "supporting", sections.length ? "The model did not put these changes in a section." : "", rest, true));
   return sections;
 }
 
-// The guides made before the length option have no suffix: they are Detailed.
-export const cachePath = (repo, number, sha, length) => `${dataDir()}/${repo.replace(/[^\w.-]+/g, "__")}-${number}-${sha}${lengthOf(length) === "Detailed" ? "" : `-${lengthOf(length).toLowerCase()}`}.json`;
+// "g2": the guides with a separate check line and shorter texts.
+export const cachePath = (repo, number, sha, length) => `${dataDir()}/${repo.replace(/[^\w.-]+/g, "__")}-${number}-${sha}-${lengthOf(length).toLowerCase()}-g2.json`;
 
 export async function readCache(path) {
   try { return JSON.parse(await fs.readFile(path, "utf8")); } catch { return null; }

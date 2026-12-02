@@ -26,6 +26,14 @@ By hand:
 
 Herdr reloads the mod when its files change. You do not have to restart Herdr. Do not copy the folder with `cp -r`: that replaces your `config.json`.
 
+## The guide view
+
+The guide shows the points of a pull request without code. Code opens only when you ask for it.
+
+- Two layouts: `Outline` shows all points in one column, `One point` shows one point in large type. The control in the top bar, or the key `v`, changes the layout.
+- `j` and `k` select a point. `r` agrees with it. `enter` opens and closes its code.
+- `g` starts an agent in a new tab with the selected point as its task. The agent reads the diff and does not change files.
+
 ## Before you install
 
 - The mod runs `gh` and `claude` (Claude Code). Both must be installed and logged in.

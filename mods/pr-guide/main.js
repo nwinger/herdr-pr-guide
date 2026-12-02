@@ -6,6 +6,7 @@ import { exec, spaces, panes, focused, theme, settings, window, nextCommand, che
 import { gh, loadConfig, parseDiff, generate, plainGuide, reconcile, cachePath, rewrite, readCache, writeCache, LENGTHS, lengthOf } from "./guide.js";
 import { loadReviews, loadDetails, submitReview, replyToThread, commentOnPr, setResolved, listRepos, searchRepos } from "./github.js";
 import { palette, THEME_NAMES, language, tokenize } from "./syntax.js";
+import { stepLayout, toggleCode, askAgent, renderLayout } from "./layouts.js";
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ROW_BUDGET = 700;      // diff rows open at the start, over all sections
@@ -67,7 +68,7 @@ export default class PrGuide extends View {
     this.repo = null; this.prs = []; this.repoBusy = false; this.repoError = null;
     this.busy = null; this.error = null; this.note = null; this.token = 0;
     this.pr = null; this.files = []; this.guideSections = []; this.diffSections = []; this.view = "guide";
-    this.sel = 0; this.open = {}; this.reviewed = {}; this.hideTests = false; this.onlyThreads = false;
+    this.sel = 0; this.open = {}; this.reviewed = {}; this.doubted = {}; this.hideTests = false; this.onlyThreads = false;
     this.details = null; this.threadMap = new Map(); this.unplaced = []; this.openThreads = {};
     this.pending = []; this.composer = null; this.reviewOpen = false; this.posting = null; this.postError = null;
     this.focusCount = 0;
@@ -107,6 +108,9 @@ export default class PrGuide extends View {
           const s = this.guideSections[this.sel], now = s?.source?.length ?? lengthOf(shared("pr-guide.length"));
           if (this.view === "guide" && s?.source) cx.spawn(cx => this.setSectionLength(this.sel, LENGTHS[(LENGTHS.indexOf(now) + 1) % LENGTHS.length], cx));
         }
+        else if (command === "layout") stepLayout();
+        else if (command === "code") { if (this.view === "guide") toggleCode(this, this.sel); }
+        else if (command === "agree") { if (this.view === "guide") this.toggleReviewed(this.sel, cx); }
         else if (command === "theme-next" || command === "theme-prev") this.stepTheme(command === "theme-next" ? 1 : -1);
         cx.notify();
       }
@@ -334,8 +338,9 @@ export default class PrGuide extends View {
       this.guidePath = path; this.lengthMenu = null; this.rewriting = null;
       this.diffSections = reconcile(plainGuide(files), files);
       this.stateKey = `${repo}#${pr.number}@${pr.headRefOid}`;
-      if (fresh) localStorage.removeItem(`reviewed:${this.stateKey}`);
+      if (fresh) { localStorage.removeItem(`reviewed:${this.stateKey}`); localStorage.removeItem(`doubted:${this.stateKey}`); }
       this.reviewed = load(`reviewed:${this.stateKey}`, {});
+      this.doubted = load(`doubted:${this.stateKey}`, {});
       this.pending = load(`pending:${this.stateKey}`, []);
       this.sel = Math.max(0, this.guideSections.findIndex((_s, i) => !this.reviewed[i]));
       this.setDetails(loaded);
@@ -345,6 +350,8 @@ export default class PrGuide extends View {
       this.error = String(e.message ?? e);
     }
     this.busy = null; cx.notify();
+    // A copy made by a reload or a new tab has no keyboard until Herdr sends "focus": take it when the guide shows.
+    if (this.focusCount === 0 && !checking()) this.handle.focus();
   }
 
   /** Puts each review thread on its diff line. A thread on a line that the diff does not show goes to Activity. */
@@ -369,33 +376,40 @@ export default class PrGuide extends View {
     this.setDetails(details); cx.notify();
   }
 
-  /** Opens diffs from the top until the row budget is used. Reviewed sections and generated files stay closed. */
+  /** The guide starts with all code closed. The diff view opens diffs from the top until the row budget is used. Generated files stay closed. */
   setDefaultOpen() {
     this.open = {};
     const talk = new Set([...this.threadMap.entries()].filter(([, list]) => list.some(t => !t.resolved)).map(([key]) => key.split("|")[0]));
     for (const p of this.pending) talk.add(p.path);
-    for (const view of ["guide", "diff"]) {
-      let used = 0;
-      (view === "diff" ? this.diffSections : this.guideSections).forEach((s, si) => s.groups.forEach((g, gi) => {
-        const rows = Math.min(g.rows.length, GROUP_LIMIT), done = view === "guide" && this.reviewed[si];
-        const fits = !done && g.file.kind !== "generated" && !(this.hideTests && g.file.kind === "test") && used + rows <= ROW_BUDGET;
-        const show = fits || (!done && talk.has(g.file.path));
-        if (show) used += rows;
-        this.open[`${view}:${si}:${gi}`] = show;
-      }));
-    }
+    let used = 0;
+    this.diffSections.forEach((s, si) => s.groups.forEach((g, gi) => {
+      const rows = Math.min(g.rows.length, GROUP_LIMIT);
+      const fits = g.file.kind !== "generated" && !(this.hideTests && g.file.kind === "test") && used + rows <= ROW_BUDGET;
+      const show = fits || talk.has(g.file.path);
+      if (show) used += rows;
+      this.open[`diff:${si}:${gi}`] = show;
+    }));
   }
 
   toggleReviewed(si, cx) {
     if (this.reviewed[si]) delete this.reviewed[si]; else this.reviewed[si] = true;
     save(`reviewed:${this.stateKey}`, this.reviewed);
-    this.guideSections[si].groups.forEach((g, gi) => { this.open[`guide:${si}:${gi}`] = !this.reviewed[si] && g.file.kind !== "generated" && g.rows.length <= GROUP_LIMIT; });
+    if (this.reviewed[si]) { delete this.doubted[si]; save(`doubted:${this.stateKey}`, this.doubted); }
+    this.guideSections[si].groups.forEach((_g, gi) => { this.open[`guide:${si}:${gi}`] = false; });
     cx.notify();
   }
 
   select(si, cx) {
+    const from = this.sel;
     this.sel = Math.max(0, Math.min(this.sections.length - 1, si));
-    this.scroll.scroll_to_item(this.sel + 1); // child 0 is the summary
+    let item = this.sel + 1; // child 0 is the summary
+    // Also show the neighbor in the direction of travel, so the selection does not stick to the edge.
+    if (this.view === "guide" && this.sel !== from) {
+      const next = this.sel + (this.sel > from ? 1 : -1), s = this.sections[next];
+      if (!s || !s.groups.some((_g, gi) => this.open[`guide:${next}:${gi}`])) item = next + 1;
+    }
+    this.scroll.scroll_to_item(item);
+    cx.timer?.after?.(60, (cx) => cx.notify()); // the top bar shows the title once the scroll has run
     cx.notify();
   }
 
@@ -509,6 +523,9 @@ export default class PrGuide extends View {
       else if (k === "j" || k === "down") this.select(this.sel + 1, cx);
       else if (k === "k" || k === "up") this.select(this.sel - 1, cx);
       else if (k === "r" && this.view === "guide" && this.sections.length) { const was = this.reviewed[this.sel]; this.toggleReviewed(this.sel, cx); if (!was) this.select(this.sel + 1, cx); }
+      else if (k === "v" && this.view === "guide") stepLayout();
+      else if ((k === "enter" || k === "space") && this.view === "guide") toggleCode(this, this.sel);
+      else if (k === "g" && this.view === "guide") askAgent(this, this.sel);
       else if (k === "o") this.openInBrowser(this.pr.url);
       else if (k === "a") { this.reviewOpen = !this.reviewOpen; if (this.reviewOpen) this.reviewBody.focus(); }
       else if (k === "t") { this.hideTests = !this.hideTests; this.setDefaultOpen(); }
@@ -797,7 +814,7 @@ export default class PrGuide extends View {
     const id = `${this.view}:${si}:${gi}`, open = Boolean(this.open[id]), f = g.file;
     const parts = f.path.split("/"), name = parts.pop(), lang = language(f.path);
     const gutter = Math.ceil(Math.max(4, String(Math.max(0, ...g.rows.map(r => r.number ?? 0))).length) * size * 0.64) + 6;
-    const color = f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked;
+    const color = f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.dim;
     let talk = 0;
     for (const r of g.rows) if (r.number !== undefined) {
       const key = `${f.path}|${r.kind === "-" ? "LEFT" : "RIGHT"}|${r.number}`;
@@ -831,7 +848,7 @@ export default class PrGuide extends View {
         .child(div().w(10).flex_none().text_size(11).text_color(color).child(f.status))
         .child(div().flex_none().max_w(320).truncate().text_size(12).font_medium().text_color(c.text).child(name))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(c.comment).child(parts.join("/")))
-        .when(talk > 0, el => el.child(div().flex_none().px(5).rounded(4).text_size(10).bg(t.accent).text_color(t.accent_foreground).child(`${talk} open`)))
+        .when(talk > 0, el => el.child(div().flex_none().text_size(11).text_color(t.ansi3).child(`${talk} ${talk === 1 ? "thread" : "threads"}`)))
         .when(f.kind !== "code", el => el.child(div().flex_none().px(5).rounded(4).border_1().border_color(c.line).text_size(10).text_color(c.comment).child(f.kind)))
         .child(this.counts(g.add, g.del, t)))
       .when(open || Boolean(near), el => el.child(v_flex().w_full().py(4).children(body)
@@ -857,6 +874,8 @@ export default class PrGuide extends View {
         .when(guide && Boolean(s.source) && Boolean(this.guide?.model), el => el.child(this.lengthControl(s, si, t))))
       .when(!done && Boolean(s.explanation), el => el.child(div().w_full().text_size(13).line_height("20px").text_color(t.foreground)
         .child(TextView.markdown(`pg-md-${si}-${s.source?.length ?? ""}`, s.explanation).raw_html(false).selectable(true))))
+      .when(!done && Boolean(s.check), el => el.child(div().w_full().text_size(13).line_height("20px").text_color(t.blocked)
+        .child(TextView.markdown(`pg-ck-${si}`, `Check: ${s.check}`).raw_html(false).selectable(true))))
       .when(!done && wide && s.groups.length > 1, el => el.child(v_flex().gap(2).pt(4)
         .child(div().pb(2).text_size(11).text_color(t.dim).child("Files to review"))
         .children(s.groups.map((g, gi) => {
@@ -917,6 +936,7 @@ export default class PrGuide extends View {
     this.pendingMap = new Map();
     for (const p of this.pending) this.pendingMap.set(p.key, [...(this.pendingMap.get(p.key) ?? []), p]);
     const setView = (view) => (cx) => { this.view = view; this.sel = 0; cx.notify(); };
+    if (ready && this.view === "guide") return renderLayout(this, t, { c, size });
     return v_flex().size_full().min_h(0)
       .child(h_flex().h(48).flex_none().px(16).gap(10).items_center().border_b(1).border_color(t.border)
         .child(this.button("pg-back", "←", t, cx => this.backToList(cx)))
@@ -969,9 +989,10 @@ export default class PrGuide extends View {
 
   render(_cx) {
     const t = theme();
-    return v_flex().id("pr-guide").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
+    return v_flex().id("pr-guide").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_mouse_down("left", () => { if (this.focusCount === 0) this.handle.focus(); })
       .on_key_down((e, cx) => this.key(e, cx))
       .child(this.screen === "guide" ? this.renderGuide(t) : this.renderList(t));
   }
