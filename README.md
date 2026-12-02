@@ -33,6 +33,7 @@ The guide shows the points of a pull request without code. Code opens only when 
 - Two layouts: `Outline` shows all points in one column, `One point` shows one point in large type. The control in the top bar, or the key `v`, changes the layout.
 - `j` and `k` select a point. `r` agrees with it. `enter` opens and closes its code.
 - `g` starts an agent in a new tab with the selected point as its task. The agent reads the diff and does not change files.
+- A point that you asked an agent about shows `?`. `u` takes the mark away. `r` agrees and also takes it away.
 
 ## Before you install
 
