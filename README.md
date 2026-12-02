@@ -41,3 +41,7 @@ The guide shows the points of a pull request without code. Code opens only when 
 - The mod sends the title, the description and the diff of each pull request that you open to the model, also for private repositories.
 - The mod writes to GitHub only when you send a review, a reply or a resolve. These writes are not tested yet.
 - `config.json` selects the model (`haiku`) and the Claude Code profile. `"claude_config_dir": null` uses your normal profile.
+
+## License
+
+MIT. See `LICENSE`.
