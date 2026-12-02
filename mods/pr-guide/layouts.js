@@ -5,7 +5,7 @@
 //   focus     a rail of titles; one point in large type
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { run, shared, setShared, spaces, agents } from "herdr";
+import { run, shared, setShared, spaces, agents, home } from "herdr";
 import { lengthOf } from "./guide.js";
 
 export const LAYOUTS = [["outline", "Outline"], ["focus", "One point"]];
@@ -34,6 +34,12 @@ export function agentTab(view, si) {
 /** A doubted point: the reviewer asked an agent about it. It stays marked until the reviewer agrees. */
 function markDoubt(view, si) { view.doubted[si] = true; localStorage.setItem(`doubted:${view.stateKey}`, JSON.stringify(view.doubted)); }
 
+/** Takes the doubt mark of a point away. The tab of the agent stays. */
+export function clearDoubt(view, si) {
+  if (!view.doubted[si]) return;
+  delete view.doubted[si]; localStorage.setItem(`doubted:${view.stateKey}`, JSON.stringify(view.doubted));
+}
+
 /** Starts an agent in a new tab with one point as its task. The agent reads; it does not write. */
 export function askAgent(view, si) {
   const s = view.guideSections[si], pr = view.pr;
@@ -51,7 +57,10 @@ export function askAgent(view, si) {
   const tab = agentTab(view, si);
   if (tab) { run("tab.select", { id: tab.id }); return; }
   markDoubt(view, si);
-  run("tab.new", { name: agentTabName(view, si), argv: [view.config?.claude || "claude"], task });
+  // The agent uses the Claude Code profile of config.json, as the guide does. `env` also starts the program itself where `claude` is a shell function.
+  const profile = (view.config?.claude_config_dir || "").replace(/^~(?=\/|$)/, home());
+  const claude = view.config?.claude || "claude";
+  run("tab.new", { name: agentTabName(view, si), argv: profile ? ["env", `CLAUDE_CONFIG_DIR=${profile}`, claude] : [claude], task });
 }
 
 // ---- parts that the layouts share ----
@@ -96,7 +105,8 @@ function fileChip(view, si, g, gi, t, bright) {
 
 function fileRow(view, si, g, gi, t) {
   const id = `guide:${si}:${gi}`, open = Boolean(view.open[id]), parts = g.file.path.split("/"), name = parts.pop();
-  return h_flex().id(`pp-fr-${id}`).h(30).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+  return h_flex().id(`pp-fr-${id}`).h(30).px(13).gap(8) // 13: the padding and the border of the code card, so a row does not move when it opens
+   .items_center().rounded(6).cursor_pointer()
     .when(open, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
     .on_click((_e, cx) => { view.open[id] = !open; cx.notify(); })
     .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(open ? "▾" : "▸"))
@@ -220,7 +230,8 @@ function outline(view, t, x) {
     // The actions sit in the title row: no point changes its height when the selection moves, and they stay in view above a long diff.
     const agent = doubt || current ? agentTab(view, si) : null, open = s.groups.reduce((n, g) => n + talk(view, g), 0);
     const asked = agent ? (agent.status === "done" || agent.status === "idle" ? "Agent answered" : agent.status === "blocked" ? "Agent waits for you" : "Agent works") : "Asked an agent";
-    const actions = h_flex().w(SLOT).flex_none().gap(2).items_center().justify_end()
+    const actions = h_flex().w(doubt ? SLOT + 90 : SLOT).flex_none().gap(2).items_center().justify_end()
+      .when(doubt, el => el.child(action(view, "pp-a-unmark", "Unmark", "u", t, cx => { clearDoubt(view, si); cx.notify(); })))
       .child(action(view, "pp-a-agent", agent ? "Go to agent" : "Ask agent", "g", t, (cx) => { askAgent(view, si); cx.notify(); }))
       .child(action(view, "pp-a-code", code.length ? "Close code" : "Open code", "enter", t, cx => { toggleCode(view, si); cx.notify(); }))
       .child(div().w(6))
@@ -274,7 +285,10 @@ function outline(view, t, x) {
 
 // ---- One point ----
 // A rail with the title, the summary and the titles of all points. The selected point fills the rest
-// in large type, with its files as rows and the three actions as buttons.
+// in large type, with its files as rows and the three actions as buttons. The code of a file opens in place of its row.
+
+const FOCUS_TEXT_W = 696; // the measure of the text of a point
+const FOCUS_CODE_W = 1200; // room for a code line of 120 characters, with the padding of the column
 
 function focus(view, t, x) {
   const pr = view.pr, sel = view.sel, s = view.guideSections[sel], n = view.guideSections.length;
@@ -293,10 +307,12 @@ function focus(view, t, x) {
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(done ? t.dim : current ? t.foreground : t.muted).child(p.title));
     })));
   if (!s) return h_flex().flex_1().min_h(0).child(rail);
-  const done = Boolean(view.reviewed[sel]), code = openGroups(view, s, sel, t, x);
+  const done = Boolean(view.reviewed[sel]), code = s.groups.filter((_g, gi) => view.open[`guide:${sel}:${gi}`]);
   const column = (el, max) => h_flex().w_full().flex_none().justify_center().child(el.w_full().max_w(max).px(32));
   const main = v_flex().id(`pp-c-main-${sel}`).flex_1().min_w(0).h_full().overflow_y_scrollbar()
     .child(column(v_flex().pt(44).gap(16)
+      // Two widths with one left edge: the text keeps a reading measure, the files and their code take the full column.
+      .child(v_flex().w_full().max_w(FOCUS_TEXT_W).gap(16)
       .child(h_flex().gap(10).items_center().text_size(12).text_color(t.dim)
         .child(`${pad2(sel + 1)} / ${pad2(n)}`).child("·").child(s.auto ? "Not placed" : KIND[s.kind]).child(view.counts(s.add, s.del, t))
         .child(div().flex_1()).child(lengthMenu(view, s, sel, t)))
@@ -306,11 +322,15 @@ function focus(view, t, x) {
       .child(h_flex().gap(8).items_center().pt(4)
         .child(action(view, "pp-c-ok", done ? "Agreed ✓" : "Agree", "r", t, cx => { view.toggleReviewed(sel, cx); if (!done) view.select(sel + 1, cx); }, done ? undefined : "solid"))
         .child(action(view, "pp-c-code", code.length ? "Close code" : "Open code", "enter", t, cx => { toggleCode(view, sel); cx.notify(); }))
-        .child(action(view, "pp-c-agent", agentTab(view, sel) ? "Go to agent" : "Ask agent", "g", t, cx => { askAgent(view, sel); cx.notify(); })))
+        .child(action(view, "pp-c-agent", agentTab(view, sel) ? "Go to agent" : "Ask agent", "g", t, cx => { askAgent(view, sel); cx.notify(); }))
+        .when(!done && Boolean(view.doubted[sel]), el => el.child(action(view, "pp-c-unmark", "Unmark", "u", t, cx => { clearDoubt(view, sel); cx.notify(); })))))
       .child(v_flex().pt(8).gap(1)
         .child(div().pb(4).text_size(11).text_color(t.dim).child("Files changed"))
-        .children(s.groups.map((g, gi) => fileRow(view, sel, g, gi, t)))), 760))
-    .when(code.length > 0, el => el.child(column(v_flex().pt(20).gap(8).children(code), 1040)))
+        // An accordion: the code of a file opens in the place of its row. The head of the code card closes it again.
+        .children(s.groups.map((g, gi) => {
+          const card = view.open[`guide:${sel}:${gi}`] ? view.group(g, sel, gi, t, x.c, x.size) : null;
+          return card ? div().w_full().py(4).child(card) : fileRow(view, sel, g, gi, t);
+        }))), FOCUS_CODE_W))
     .child(div().h(140).flex_none());
   return h_flex().flex_1().min_h(0).items_start().child(rail).child(main);
 }

@@ -6,7 +6,7 @@ import { exec, spaces, panes, focused, theme, settings, window, nextCommand, che
 import { gh, loadConfig, parseDiff, generate, plainGuide, reconcile, cachePath, rewrite, readCache, writeCache, LENGTHS, lengthOf } from "./guide.js";
 import { loadReviews, loadDetails, submitReview, replyToThread, commentOnPr, setResolved, listRepos, searchRepos } from "./github.js";
 import { palette, THEME_NAMES, language, tokenize } from "./syntax.js";
-import { stepLayout, toggleCode, askAgent, renderLayout } from "./layouts.js";
+import { stepLayout, toggleCode, askAgent, clearDoubt, renderLayout } from "./layouts.js";
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ROW_BUDGET = 700;      // diff rows open at the start, over all sections
@@ -95,7 +95,14 @@ export default class PrGuide extends View {
         if (command === "focus") this.handle.focus();
         else if (command === "refresh") cx.spawn(cx => this.poll(cx, true));
         else if (command === "repo" && this.screen === "list") this.input.focus();
+        // The list screen: the same actions as its keys j, k and enter.
+        else if (command === "list-next" || command === "list-prev") { if (this.screen === "list") { this.listSel = Math.max(0, Math.min(this.nav.length - 1, this.listSel + (command === "list-next" ? 1 : -1))); this.listScroll.scroll_to_item(this.navAt?.[this.listSel] ?? 0); } }
+        else if (command === "list-open") { const pr = this.screen === "list" ? this.nav[this.listSel] : null; if (pr) { this.repo = pr.repo; cx.spawn(cx => this.openPr(pr.number, cx)); } }
+        else if (command === "list-review" || command === "list-created") { if (this.screen === "list") this.setTab(command.slice(5), cx); }
         else if (!guide) continue;
+        else if (command === "back") this.backToList(cx);
+        else if (command === "agent") { if (this.view === "guide") askAgent(this, this.sel); }
+        else if (command === "unmark") { if (this.view === "guide") clearDoubt(this, this.sel); }
         else if (command === "next") this.select(this.sel + 1, cx);
         else if (command === "prev") this.select(this.sel - 1, cx);
         else if (command === "guide" || command === "diff" || command === "activity") { this.view = command; this.sel = 0; }
@@ -526,6 +533,7 @@ export default class PrGuide extends View {
       else if (k === "v" && this.view === "guide") stepLayout();
       else if ((k === "enter" || k === "space") && this.view === "guide") toggleCode(this, this.sel);
       else if (k === "g" && this.view === "guide") askAgent(this, this.sel);
+      else if (k === "u" && this.view === "guide") clearDoubt(this, this.sel);
       else if (k === "o") this.openInBrowser(this.pr.url);
       else if (k === "a") { this.reviewOpen = !this.reviewOpen; if (this.reviewOpen) this.reviewBody.focus(); }
       else if (k === "t") { this.hideTests = !this.hideTests; this.setDefaultOpen(); }
